@@ -1,0 +1,10 @@
+{
+  "name": "pi-mistral-vibe",
+  "version": "0.1.0",
+  "description": "Pi provider plugin that speaks to the Mistral API exactly like the Mistral Vibe coding harness",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "pi": {
+    "extensions": ["./extensions/mistral-vibe.ts"]
+  }
+}
