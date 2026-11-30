@@ -66,6 +66,66 @@ before the wire conversion) to stderr:
 PI_MISTRAL_VIBE_DEBUG=1 pi -e ./extensions/mistral-vibe.ts --model mistral-vibe/mistral-large-4 -p "hi"
 ```
 
+## Mistral-style tool calls
+
+Pi's file/shell tools are **remapped onto Vibe's exact wire catalog** so the
+server sees the same tool calls a real Vibe client sends (relevant because the
+`mistral-vibe-cli-*` models are tuned on that toolset):
+
+| Pi tool | Wire name | Argument translation |
+|---|---|---|
+| `read` | `read_file` | Vibe's zero-indexed `offset` ↔ Pi's 1-indexed `offset`; `limit` passes through |
+| `edit` | `edit` | Vibe's single `{file_path, old_string, new_string, replace_all}` ↔ Pi's batched `{path, edits[]}` (single edit; `replace_all` has no Pi counterpart and is dropped) |
+| `write` | `write_file` | identical `{path, content}` |
+| `bash` | `bash` | `timeout_seconds` ↔ `timeout` |
+
+The four definitions (names, descriptions, JSON schemas) are byte-identical to
+the harness's. The model emits Vibe-style calls; the plugin translates them to
+Pi-native arguments for execution and storage, and re-maps them on replay.
+Pi tools with no Vibe counterpart (`codemode`, MCP tools via codemode,
+extension tools) pass through unchanged.
+
+Known limits of the mapping:
+
+- Tool *results* keep Pi's output format (Vibe's read/edit/bash return typed
+  JSON like `was_truncated`/`next_offset`; the model sees Pi's text output
+  instead). Calls and definitions are Mistral-style; results are Pi's.
+- A replayed Pi `edit` with multiple batched edits cannot map onto Vibe's
+  single-replacement call and passes through with Pi arguments.
+- `replace_all=true` against multiple matches will surface Pi's
+  single-match error; the model re-reads and adapts.
+
+## Keeping up with Vibe updates
+
+The plugin emulates a specific harness **wire generation**, selected by the
+`HARNESS_GENERATION` constant at the top of `extensions/mistral-vibe.ts`:
+
+- **`"0.1.22"` (default)** — the engine shipped with the current Vibe CLI
+  (mistral-vibe 3.1.x pins `mistralai-vibe-harness==0.1.22`). This is what
+  `uvx --from mistral-vibe vibe` runs today. Verified against the actual 3.1.5
+  wheel and the live API.
+- **`"0.1.28"`** — the next-generation engine (`mistralai-vibe-harness` 0.1.28,
+  released 2026-11-26), which no CLI release pins yet. Its wire deltas, all
+  implemented behind this flag:
+  - `stream_options: {"include_usage": true, "stream_tool_calls": true}` is
+    injected into every streaming request (and the body is re-serialized
+    compactly, which JS `JSON.stringify` already matches);
+  - tool-call-only assistant messages omit `content` instead of sending
+    `"content": null`;
+  - `image_url` content parts are sent as flat strings (Pi already does this;
+    the stable generation nests `{"url": ...}`, so the plugin wraps it there);
+  - `prompt_cache_key` and `x-affinity` become host-wired config fields
+    (left unset here until the CLI shows what it stamps);
+  - thinking chunks may carry Mistral `signature`/`closed` metadata on replay
+    (Pi does not preserve these today — only relevant cross-provider).
+
+  The reasoning_effort mapping (`off` → `"none"`, levels as written, lowest
+  level when a model cannot turn reasoning off) is identical in both
+  generations.
+
+When mistral-vibe ships a release pinning 0.1.28+, flip the constant and
+bump `VIBE_VERSION`.
+
 ## Known micro-differences
 
 - `temperature` `1.0` serializes as `1` in JSON (JS numbers); Python's SDK

@@ -45,6 +45,20 @@ import { join } from "node:path";
 // Constants — mirrored from the Mistral Vibe harness
 // =============================================================================
 
+/**
+ * Which Mistral Vibe harness wire generation to emulate.
+ *
+ *  - "0.1.22": the engine shipped with the current Vibe CLI (mistral-vibe 3.1.x
+ *    pins mistralai-vibe-harness==0.1.22). This is what `uvx --from mistral-vibe
+ *    vibe` runs today.
+ *  - "0.1.28": the next-generation engine (mistralai-vibe-harness 0.1.28,
+ *    released 2026-11-26). Not yet pinned by any mistral-vibe CLI release, but
+ *    it changes the wire (see the deltas inline). Flip this constant when the
+ *    CLI ships on the new engine.
+ */
+const HARNESS_GENERATION: "0.1.22" | "0.1.28" = "0.1.22";
+const NEXT_GEN = HARNESS_GENERATION !== "0.1.22";
+
 /** Vibe release emulated by this provider (request `metadata.version`). */
 const VIBE_VERSION = "3.1.5";
 /** Version of the `mistralai` Python SDK bundled with Vibe (user-agent). */
@@ -213,7 +227,9 @@ function flattenTextChunks(content: unknown): string | undefined {
 	return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
-/** Reshape one message to Vibe's wire shape. Operates on Pi's internal form. */
+/**
+ * Reshape one message to Vibe's wire shape. Operates on Pi's internal form.
+ */
 function shapeMessage(message: unknown): unknown {
 	if (!message || typeof message !== "object") return message;
 	const msg = { ...(message as Record<string, unknown>) };
@@ -221,11 +237,21 @@ function shapeMessage(message: unknown): unknown {
 		case "assistant": {
 			// Vibe never sends the `prefix` flag.
 			delete msg.prefix;
-			// Vibe's replayed tool calls carry only id/type/function (no index).
+			// Vibe's replayed tool calls carry only id/type/function (no index),
+			// with Vibe-style names and arguments.
 			if (Array.isArray(msg.toolCalls)) {
 				msg.toolCalls = (msg.toolCalls as Array<Record<string, unknown>>).map((tc) => {
 					if (!tc || typeof tc !== "object") return tc;
 					const { index: _index, ...rest } = tc;
+					const fn = rest.function as Record<string, unknown> | undefined;
+					if (fn && typeof fn.name === "string") {
+						const wireName = TOOL_WIRE_NAME[fn.name];
+						const mapped = { ...fn, name: wireName ?? fn.name };
+						if (wireName && typeof fn.arguments === "string") {
+							mapped.arguments = replayArgsToVibe(wireName, fn.arguments);
+						}
+						rest.function = mapped;
+					}
 					return rest;
 				});
 			}
@@ -240,7 +266,11 @@ function shapeMessage(message: unknown): unknown {
 				}
 				// With thinking chunks: keep the chunk array (matches Vibe's replay).
 			}
-			if (msg.content === undefined && hasToolCalls) msg.content = null; // Vibe: explicit null next to tool calls
+			if (msg.content === undefined && hasToolCalls) {
+				// 0.1.22 sends an explicit null next to tool calls; 0.1.28 omits the key.
+				if (NEXT_GEN) delete msg.content;
+				else msg.content = null;
+			}
 			if (msg.content === undefined && !hasToolCalls) delete msg.content;
 			break;
 		}
@@ -250,6 +280,14 @@ function shapeMessage(message: unknown): unknown {
 				const hasImages = (msg.content as Array<Record<string, unknown>>).some(
 					(c) => c?.type === "image_url",
 				);
+				for (const chunk of msg.content as Array<Record<string, unknown>>) {
+					if (!chunk || chunk.type !== "image_url") continue;
+					if (!NEXT_GEN && typeof chunk.imageUrl === "string") {
+						// 0.1.22 nests the URL: {"image_url": {"url": ...}}. Pi already
+						// sends the flat string that the 0.1.28 engine uses.
+						chunk.imageUrl = { url: chunk.imageUrl };
+					}
+				}
 				if (!hasImages) {
 					const text = flattenTextChunks(msg.content);
 					if (text !== undefined) msg.content = text;
@@ -270,6 +308,7 @@ function orderPayload(payload: Record<string, unknown>): Record<string, unknown>
 		"top_p",
 		"max_tokens",
 		"stream",
+		"stream_options",
 		"random_seed",
 		"metadata",
 		"response_format",
@@ -323,24 +362,289 @@ function shapeVibePayload(
 		Array.isArray(shaped.messages) ? (shaped.messages as unknown[]) : [],
 	);
 
+	// Next-gen engine (0.1.28): its StreamToolCallsClient injects stream_options
+	// into every streaming /v1/chat/completions body (usage + streamed tool
+	// calls) and re-serializes compactly. Injected with snake_case keys because
+	// Pi's wire conversion only remaps its known camelCase fields and passes
+	// unknown keys through.
+	if (NEXT_GEN) {
+		shaped["stream_options"] = { include_usage: true, stream_tool_calls: true };
+	}
+
 	// Messages to Vibe's exact wire shape.
 	if (Array.isArray(shaped.messages)) {
 		shaped.messages = (shaped.messages as unknown[]).map(shapeMessage);
 	}
 
-	// Tools: bare function definitions, no `strict` field.
+	// Tools: mapped to Vibe's exact tool catalog (names, descriptions, schemas),
+	// emitted in Vibe's assembly order (read_file, edit, write_file, bash, then
+	// the rest), and always bare function definitions (no `strict` field).
 	if (Array.isArray(shaped.tools)) {
-		shaped.tools = (shaped.tools as Array<Record<string, unknown>>).map((tool) => {
+		const mapped: Array<Record<string, unknown>> = [];
+		const unmapped: Array<Record<string, unknown>> = [];
+		for (const tool of shaped.tools as Array<Record<string, unknown>>) {
 			const fn = tool?.function as Record<string, unknown> | undefined;
-			if (fn && "strict" in fn) {
-				const { strict: _strict, ...rest } = fn;
-				return { ...tool, function: rest };
+			if (!fn) {
+				unmapped.push(tool);
+				continue;
 			}
-			return tool;
-		});
+			const { strict: _strict, ...fnRest } = fn;
+			const vibeDef = VIBE_TOOL_DEFS[TOOL_WIRE_NAME[fnRest.name as string] ?? ""];
+			if (vibeDef) {
+				mapped.push({
+					...tool,
+					function: {
+						name: vibeDef.name,
+						description: vibeDef.description,
+						parameters: vibeDef.parameters,
+					},
+				});
+			} else {
+				unmapped.push({ ...tool, function: fnRest });
+			}
+		}
+		mapped.sort(
+			(a, b) =>
+				VIBE_TOOL_ORDER.indexOf((a.function as { name: string }).name) -
+				VIBE_TOOL_ORDER.indexOf((b.function as { name: string }).name),
+		);
+		shaped.tools = [...mapped, ...unmapped];
 	}
 
 	return orderPayload(shaped);
+}
+
+// =============================================================================
+// Tool-call mapping — Pi's tools to Vibe's exact wire catalog
+// =============================================================================
+
+/**
+ * Vibe's built-in tool definitions, byte-for-byte from the harness (extracted
+ * from harness/core/src/core/prompt/snapshots/...initial_llm_request.snap of
+ * mistralai-vibe-harness 0.1.22). Tools Pi has no counterpart for (skill,
+ * search_tool_functions, run_typescript, process.*, agents.*) are not mapped —
+ * Pi's own tools (codemode, MCP-via-codemode, extensions) pass through as-is.
+ */
+const VIBE_TOOL_DEFS: Record<
+	string,
+	{ name: string; description: string; parameters: Record<string, unknown> }
+> = {
+	read_file: {
+		name: "read_file",
+		description:
+			"Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				path: { type: "string" },
+				offset: { type: "integer", default: 0, minimum: 0 },
+				limit: { type: ["integer", "null"], default: null, minimum: 1 },
+			},
+			required: ["path"],
+		},
+	},
+	edit: {
+		name: "edit",
+		description:
+			'Exact string replacement in a file.\n\nRead the current file first. `old_string` must match exactly, including whitespace and indentation. Line endings don\'t need to match: the file keeps its own. With `replace_all=false` (the default), `old_string` must occur exactly once; set `replace_all=true` only to replace every occurrence. If an edit fails, re-read the file before retrying.\n\nExample:\n{"file_path":"src/config.ts","old_string":"const mode = \\"old\\";","new_string":"const mode = \\"new\\";","replace_all":false}',
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				file_path: {
+					type: "string",
+					description: "Path to the existing text file to edit. Use `file_path`; `path` is not accepted.",
+				},
+				old_string: {
+					type: "string",
+					description:
+						"Exact text to find, including whitespace and indentation. It must occur exactly once unless `replace_all` is true.",
+					minLength: 1,
+				},
+				new_string: {
+					type: "string",
+					description:
+						"Exact replacement text for `old_string`. It may be empty to delete the matched text, but it must differ from `old_string`.",
+				},
+				replace_all: {
+					type: "boolean",
+					description:
+						"When false (the default), replace the single `old_string` match. When true, replace every occurrence of `old_string`.",
+					default: false,
+				},
+			},
+			required: ["file_path", "old_string", "new_string"],
+		},
+	},
+	write_file: {
+		name: "write_file",
+		description:
+			"Create or overwrite a UTF-8 file. Line breaks in `content` can be `\\n`, `\\r\\n` or `\\r`: the file keeps the line endings of the file it replaces, and a new file uses the repository's line endings when they can be found, or the platform default otherwise. To change a file's line endings, run a command such as `unix2dos` or `dos2unix`.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				path: { type: "string" },
+				content: { type: "string" },
+			},
+			required: ["path", "content"],
+		},
+	},
+	bash: {
+		name: "bash",
+		description:
+			"Run a shell command and capture stdout, stderr, and its return code.\n\nThe call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				command: { type: "string" },
+				timeout_seconds: {
+					type: "integer",
+					default: 120,
+					description:
+						"Seconds the command may run: 120 by default, at most 300. A command that runs longer is stopped, and the result keeps the output it wrote so far with `timed_out` set. For longer work, use `tools.process.start` instead.",
+					minimum: 1,
+					maximum: 300,
+				},
+			},
+			required: ["command"],
+		},
+	},
+};
+
+/** Vibe's tool assembly order (harness tools/resolved/assembly.rs). */
+const VIBE_TOOL_ORDER = ["read_file", "edit", "write_file", "bash"];
+
+/** Pi tool name → Vibe wire tool name. */
+const TOOL_WIRE_NAME: Record<string, string> = {
+	read: "read_file",
+	write: "write_file",
+	edit: "edit",
+	bash: "bash",
+};
+
+const WIRE_TOOL_NAME: Record<string, string> = Object.fromEntries(
+	Object.entries(TOOL_WIRE_NAME).map(([pi, wire]) => [wire, pi]),
+);
+
+/**
+ * Convert a model's Vibe-style tool arguments to Pi-native arguments so Pi can
+ * execute the call. Shape-checked; unconverted (null) means pass through.
+ */
+function vibeArgsToPi(wireName: string, args: unknown): Record<string, unknown> | null {
+	if (!args || typeof args !== "object") return null;
+	const a = args as Record<string, unknown>;
+	switch (wireName) {
+		case "read_file": {
+			if (typeof a.path !== "string") return null;
+			const pi: Record<string, unknown> = { path: a.path };
+			// Vibe reads are zero-indexed; Pi's read offset is 1-indexed.
+			if (typeof a.offset === "number") pi.offset = a.offset + 1;
+			if (typeof a.limit === "number") pi.limit = a.limit;
+			return pi;
+		}
+		case "edit": {
+			if (typeof a.file_path !== "string" || typeof a.old_string !== "string" || typeof a.new_string !== "string") {
+				return null;
+			}
+			// Pi's edit batches edits; a Vibe call is a single replacement.
+			// (replace_all has no Pi counterpart — the single-match rule applies;
+			// on multiple matches Pi's edit errors and the model adapts.)
+			return { path: a.file_path, edits: [{ oldText: a.old_string, newText: a.new_string }] };
+		}
+		case "write_file": {
+			if (typeof a.path !== "string" || typeof a.content !== "string") return null;
+			return { path: a.path, content: a.content };
+		}
+		case "bash": {
+			if (typeof a.command !== "string") return null;
+			const pi: Record<string, unknown> = { command: a.command };
+			if (typeof a.timeout_seconds === "number") pi.timeout = a.timeout_seconds;
+			return pi;
+		}
+	}
+	return null;
+}
+
+/**
+ * Convert Pi-native arguments back to Vibe-style for replay, from the stored
+ * (post-mapping) tool call. Shape-checked; unconverted means pass through.
+ * `wireName` is the wire name; `argsJson` the serialized arguments string.
+ */
+function replayArgsToVibe(wireName: string, argsJson: string): string {
+	let args: unknown;
+	try {
+		args = JSON.parse(argsJson);
+	} catch {
+		return argsJson;
+	}
+	if (!args || typeof args !== "object") return argsJson;
+	const a = args as Record<string, unknown>;
+	switch (wireName) {
+		case "read_file": {
+			if (typeof a.path !== "string") return argsJson;
+			const vibe: Record<string, unknown> = { path: a.path };
+			// Pi's read offset is 1-indexed; Vibe's is zero-indexed.
+			if (typeof a.offset === "number") vibe.offset = a.offset - 1;
+			if (typeof a.limit === "number") vibe.limit = a.limit;
+			return JSON.stringify(vibe);
+		}
+		case "edit": {
+			// Only a single Pi edit maps onto Vibe's single-replacement call.
+			if (typeof a.path !== "string" || !Array.isArray(a.edits) || a.edits.length !== 1) return argsJson;
+			const e = a.edits[0] as Record<string, unknown>;
+			if (typeof e?.oldText !== "string" || typeof e?.newText !== "string") return argsJson;
+			return JSON.stringify({ file_path: a.path, old_string: e.oldText, new_string: e.newText });
+		}
+		case "write_file": {
+			if (typeof a.path !== "string" || typeof a.content !== "string") return argsJson;
+			return argsJson; // identical shape
+		}
+		case "bash": {
+			if (typeof a.command !== "string") return argsJson;
+			const vibe: Record<string, unknown> = { command: a.command };
+			if (typeof a.timeout === "number") vibe.timeout_seconds = a.timeout;
+			return JSON.stringify(vibe);
+		}
+	}
+	return argsJson;
+}
+
+/**
+ * Rewrite model-emitted tool-call events from Vibe's tool catalog back to
+ * Pi-native names and arguments, in place, so Pi executes and stores them in
+ * its own shape (and replay maps them forward again).
+ */
+function mapModelToolCallEvent(event: unknown): unknown {
+	if (!event || typeof event !== "object") return event;
+	const ev = event as Record<string, unknown>;
+	if (ev.type !== "toolcall_start" && ev.type !== "toolcall_end") return event;
+
+	const blocks: Array<Record<string, unknown>> = [];
+	if (ev.type === "toolcall_end" && ev.toolCall && typeof ev.toolCall === "object") {
+		blocks.push(ev.toolCall as Record<string, unknown>);
+	}
+	const partial = ev.partial as Record<string, unknown> | undefined;
+	const content = partial?.content;
+	if (Array.isArray(content)) {
+		const block = content[ev.contentIndex as number] as Record<string, unknown> | undefined;
+		if (block && block.type === "toolCall") blocks.push(block);
+	}
+
+	for (const block of blocks) {
+		if (typeof block.name !== "string") continue;
+		const piName = WIRE_TOOL_NAME[block.name];
+		if (!piName) continue;
+		const wireName = TOOL_WIRE_NAME[piName];
+		block.name = piName;
+		if (ev.type === "toolcall_end") {
+			const converted = vibeArgsToPi(wireName, block.arguments);
+			if (converted) block.arguments = converted;
+		}
+	}
+	return event;
 }
 
 // =============================================================================
@@ -387,7 +691,7 @@ export function streamVibe(
 				},
 			} as SimpleStreamOptions);
 
-			for await (const event of inner) stream.push(event);
+			for await (const event of inner) stream.push(mapModelToolCallEvent(event));
 			stream.end();
 		} catch (error) {
 			stream.push({
