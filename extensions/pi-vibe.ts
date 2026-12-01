@@ -1,7 +1,7 @@
 /**
  * Mistral Vibe provider for Pi.
  *
- * Registers a "mistral-vibe" provider that talks to the Mistral API in exactly
+ * Registers a "pi-vibe" provider that talks to the Mistral API in exactly
  * the same way the Mistral Vibe coding harness does, so requests are
  * indistinguishable from a Mistral Vibe client on the server side:
  *
@@ -129,7 +129,9 @@ async function readStoredApiKey(pi: ExtensionAPI): Promise<string | undefined> {
 	} catch {
 		return undefined;
 	}
-	const entry = auth["mistral-vibe"] as { type?: unknown; key?: unknown } | undefined;
+	// "pi-vibe" is the current provider id; "mistral-vibe" is the pre-rename id,
+	// kept so a /login credential saved under the old name still resolves.
+	const entry = (auth["pi-vibe"] ?? auth["mistral-vibe"]) as { type?: unknown; key?: unknown } | undefined;
 	if (!entry || entry.type !== "api_key" || typeof entry.key !== "string" || !entry.key) return undefined;
 	if (!entry.key.startsWith("!")) return entry.key;
 	const cmd = entry.key.slice(1);
@@ -743,7 +745,7 @@ export function streamVibe(
 				);
 			}
 
-			const debug = process.env.PI_MISTRAL_VIBE_DEBUG === "1";
+			const debug = process.env.PI_VIBE_DEBUG === "1" || process.env.PI_MISTRAL_VIBE_DEBUG === "1";
 
 			const inner = mistralApi.streamSimple({ ...model, baseUrl: model.baseUrl || MISTRAL_API_BASE }, context, {
 				...options,
@@ -755,7 +757,7 @@ export function streamVibe(
 					const shaped = shapeVibePayload(payload as Record<string, unknown>, options);
 					if (debug) {
 						console.error(
-							`[mistral-vibe] POST ${model.baseUrl || MISTRAL_API_BASE}/v1/chat/completions\n` +
+							`[pi-vibe] POST ${model.baseUrl || MISTRAL_API_BASE}/v1/chat/completions\n` +
 								JSON.stringify(shaped, null, 2),
 						);
 					}
@@ -832,7 +834,7 @@ function vibeModel(
 		id,
 		name,
 		api: "mistral-conversations",
-		provider: "mistral-vibe",
+		provider: "pi-vibe",
 		baseUrl: MISTRAL_API_BASE,
 		reasoning: opts.reasoning ?? true,
 		thinkingLevelMap: opts.thinkingLevelMap ?? MAP_OFF_NONE,
@@ -1065,14 +1067,14 @@ export default async function (pi: ExtensionAPI) {
 		);
 	}
 	const catalogWarning = catalogWarnings.length
-		? `[mistral-vibe] Could not fetch the model list from ${catalogWarnings.join(" and ")}; ` +
+		? `[pi-vibe] Could not fetch the model list from ${catalogWarnings.join(" and ")}; ` +
 			(catalogWarnings.length === 2 ? "falling back to the built-in catalog." : "using the remaining sources.")
 		: undefined;
 	if (catalogWarning) console.error(catalogWarning);
 
 	const provider = createProvider({
-		id: "mistral-vibe",
-		name: "Mistral Vibe",
+		id: "pi-vibe",
+		name: "Pi Vibe",
 		baseUrl: MISTRAL_API_BASE,
 		auth: {
 			apiKey: {

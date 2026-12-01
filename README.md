@@ -1,4 +1,4 @@
-# pi-mistral-vibe
+# pi-vibe
 
 A [Pi](https://pi.dev) provider plugin that talks to the Mistral API **exactly
 the way the Mistral Vibe coding harness does**, so your requests are
@@ -7,7 +7,7 @@ keep Pi's own system prompt and tools.
 
 ## What it does
 
-Registers a `mistral-vibe` provider in Pi. When Pi runs a turn against it, the
+Registers a `pi-vibe` provider in Pi. When Pi runs a turn against it, the
 plugin reshapes Pi's request into the exact wire format of the Mistral Vibe
 harness (v3.x "Unified Harness"):
 
@@ -31,7 +31,7 @@ the leading system prompt** is rebranded — standalone "pi"/"Pi" become
 Mistral Vibe, a coding agent harness"). Everything from the first
 `<section>` tag onward (`<tools>`, `<rules>`, `<docs>`, `<skills>`, …) is
 sent untouched. Disable with `REBRAND_SYSTEM_PROMPT = false` in
-`extensions/mistral-vibe.ts`.
+`extensions/pi-vibe.ts`.
 
 Streaming, message conversion, tool-call assembly, usage/cost accounting,
 cancellation and error handling are delegated to Pi's built-in
@@ -66,26 +66,26 @@ are used; with both failing, the built-in catalog is used unchanged.
 Try it for one invocation:
 
 ```bash
-pi -e /path/to/pi-mistral-vibe --model mistral-vibe/mistral-large-4
+pi -e /path/to/pi-vibe --model pi-vibe/mistral-large-4
 ```
 
 Install persistently:
 
 ```bash
-pi install /path/to/pi-mistral-vibe      # personal (~/.pi/agent)
-pi install -l /path/to/pi-mistral-vibe   # project (.pi/)
+pi install /path/to/pi-vibe      # personal (~/.pi/agent)
+pi install -l /path/to/pi-vibe   # project (.pi/)
 ```
 
-Then pick a model with `/model` (or `--model mistral-vibe/...`). If no API key
+Then pick a model with `/model` (or `--model pi-vibe/...`). If no API key
 is found, run `/login` and paste a Mistral API key.
 
 ## Debugging
 
-Set `PI_MISTRAL_VIBE_DEBUG=1` to print the exact request body (after shaping,
+Set `PI_VIBE_DEBUG=1` to print the exact request body (after shaping,
 before the wire conversion) to stderr:
 
 ```bash
-PI_MISTRAL_VIBE_DEBUG=1 pi -e ./extensions/mistral-vibe.ts --model mistral-vibe/mistral-large-4 -p "hi"
+PI_VIBE_DEBUG=1 pi -e ./extensions/pi-vibe.ts --model pi-vibe/mistral-large-4 -p "hi"
 ```
 
 ## Mistral-style tool calls
@@ -120,7 +120,7 @@ Known limits of the mapping:
 ## Keeping up with Vibe updates
 
 The plugin emulates a specific harness **wire generation**, selected by the
-`HARNESS_GENERATION` constant at the top of `extensions/mistral-vibe.ts`:
+`HARNESS_GENERATION` constant at the top of `extensions/pi-vibe.ts`:
 
 - **`"0.1.22"` (default)** — the engine shipped with the current Vibe CLI
   (mistral-vibe 3.1.x pins `mistralai-vibe-harness==0.1.22`). This is what
@@ -161,7 +161,7 @@ bump `VIBE_VERSION`.
 
 ## How it works
 
-`extensions/mistral-vibe.ts` wraps Pi's Mistral streaming API:
+`extensions/pi-vibe.ts` wraps Pi's Mistral streaming API:
 
 1. `streamVibe()` resolves the key Vibe-style and overrides headers
    (`user-agent`, suppresses `x-affinity`).
