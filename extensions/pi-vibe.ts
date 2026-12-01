@@ -9,7 +9,9 @@
  *   - Same credential:    MISTRAL_API_KEY (env var first, then $VIBE_HOME/.env —
  *                         Vibe's own resolution order)
  *   - Same client headers: user-agent "mistral-client-python/<sdk version>"
- *                         (what Vibe's bundled Mistral SDK sends), and no
+ *                         (the mistralai version Vibe's pyproject.toml pins —
+ *                         tracked live from GitHub, hardcoded default as fallback),
+ *                         and no
  *                         x-affinity / prompt_cache_key (the Vibe CLI sends none)
  *   - Same body shape:    temperature always sent (default 1.0),
  *                         reasoning_effort mapped like Vibe ("off" -> "none",
@@ -67,9 +69,14 @@ const REBRAND_SYSTEM_PROMPT = true;
 
 /** Vibe release emulated by this provider (request `metadata.version`). */
 const VIBE_VERSION = "3.1.5";
-/** Version of the `mistralai` Python SDK bundled with Vibe (user-agent). */
+/** Default version of the `mistralai` Python SDK bundled with Vibe (user-agent). */
 const MISTRAL_SDK_VERSION = "3.5.0";
-const MISTRAL_SDK_USER_AGENT = `mistral-client-python/${MISTRAL_SDK_VERSION}`;
+/**
+ * The user-agent sent to the Mistral API: the SDK version Vibe bundles. Starts
+ * at the hardcoded default and is refreshed from Vibe's pyproject.toml on every
+ * load (see fetchMistralSdkVersion); read at request time by streamVibe.
+ */
+let mistralSdkUserAgent = `mistral-client-python/${MISTRAL_SDK_VERSION}`;
 /** Vibe's default completion endpoint (server URL; /v1/chat/completions is appended). */
 const MISTRAL_API_BASE = "https://api.mistral.ai";
 const VIBE_ENV_KEY = "MISTRAL_API_KEY";
@@ -80,6 +87,12 @@ const VIBE_ENV_KEY = "MISTRAL_API_KEY";
  */
 const VIBE_KNOWN_MODELS_URL =
 	"https://raw.githubusercontent.com/mistralai/mistral-vibe/main/harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/completion_profile/known_models.py";
+/**
+ * Raw GitHub source of Vibe's dependency pins — fetched on every load so the
+ * emulated SDK user-agent tracks the `mistralai` version Vibe actually bundles.
+ * Falls back to the hardcoded MISTRAL_SDK_VERSION when unreachable.
+ */
+const VIBE_PYPROJECT_URL = "https://raw.githubusercontent.com/mistralai/mistral-vibe/main/pyproject.toml";
 /**
  * Vibe's picker catalog endpoint (`GET {api_base}/v1/model-catalog?surface=vibe-code`
  * in vibe/core/model_catalog/_constants.py) — what `/model` lists in the Vibe
@@ -752,7 +765,7 @@ export function streamVibe(
 				apiKey,
 				// Vibe's client headers: the bundled Mistral SDK's user agent, and
 				// no x-affinity (null suppresses Pi's session-affinity header).
-				headers: { "user-agent": MISTRAL_SDK_USER_AGENT, "x-affinity": null, ...options?.headers },
+				headers: { "user-agent": mistralSdkUserAgent, "x-affinity": null, ...options?.headers },
 				onPayload: async (payload, m) => {
 					const shaped = shapeVibePayload(payload as Record<string, unknown>, options);
 					if (debug) {
@@ -976,6 +989,23 @@ async function fetchVibeModels(): Promise<Model<"mistral-conversations">[]> {
 }
 
 /**
+ * Fetch Vibe's pyproject.toml from raw.githubusercontent.com and extract the
+ * pinned `mistralai==X.Y.Z` dependency — the SDK version Vibe bundles, which
+ * its client sends as the user-agent. Throws on any failure — the caller keeps
+ * the hardcoded MISTRAL_SDK_VERSION.
+ */
+async function fetchMistralSdkVersion(): Promise<string> {
+	const res = await fetch(VIBE_PYPROJECT_URL, {
+		signal: AbortSignal.timeout(MODEL_FETCH_TIMEOUT_MS),
+	});
+	if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${VIBE_PYPROJECT_URL}`);
+	const text = await res.text();
+	const pin = text.match(/^\s*"mistralai==([^"]+)"/m);
+	if (!pin) throw new Error(`no mistralai pin parsed from ${VIBE_PYPROJECT_URL}`);
+	return pin[1];
+}
+
+/**
  * Fetch Vibe's live picker catalog (`/v1/model-catalog?surface=vibe-code`) and
  * merge it over `base`: catalog entries update context window, vision, label and
  * reasoning map of known ids and append ids the built-in list lacks. Entries
@@ -1071,6 +1101,19 @@ export default async function (pi: ExtensionAPI) {
 			(catalogWarnings.length === 2 ? "falling back to the built-in catalog." : "using the remaining sources.")
 		: undefined;
 	if (catalogWarning) console.error(catalogWarning);
+
+	// Refresh the emulated SDK user-agent from Vibe's pyproject.toml pin, so the
+	// user-agent tracks the mistralai version Vibe bundles; on failure keep the
+	// hardcoded default.
+	try {
+		const sdkVersion = await fetchMistralSdkVersion();
+		mistralSdkUserAgent = `mistral-client-python/${sdkVersion}`;
+	} catch (error) {
+		console.error(
+			`[pi-vibe] Could not fetch the bundled mistralai version (${error instanceof Error ? error.message : String(error)}); ` +
+				`using the built-in user-agent (${mistralSdkUserAgent}).`,
+		);
+	}
 
 	const provider = createProvider({
 		id: "pi-vibe",
