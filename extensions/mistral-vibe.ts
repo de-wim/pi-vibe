@@ -59,6 +59,12 @@ import { join } from "node:path";
 const HARNESS_GENERATION: "0.1.22" | "0.1.28" = "0.1.22";
 const NEXT_GEN = HARNESS_GENERATION !== "0.1.22";
 
+/**
+ * Replace standalone "pi"/"Pi" with "Mistral Vibe" in the opening prose of the
+ * leading system prompt (before the first section tag). See rebrandSystemPrompt.
+ */
+const REBRAND_SYSTEM_PROMPT = true;
+
 /** Vibe release emulated by this provider (request `metadata.version`). */
 const VIBE_VERSION = "3.1.5";
 /** Version of the `mistralai` Python SDK bundled with Vibe (user-agent). */
@@ -67,6 +73,14 @@ const MISTRAL_SDK_USER_AGENT = `mistral-client-python/${MISTRAL_SDK_VERSION}`;
 /** Vibe's default completion endpoint (server URL; /v1/chat/completions is appended). */
 const MISTRAL_API_BASE = "https://api.mistral.ai";
 const VIBE_ENV_KEY = "MISTRAL_API_KEY";
+/**
+ * Raw GitHub source of Vibe's in-code model facts (context window, input
+ * modalities, reasoning levels) — fetched on every load so the catalog tracks
+ * upstream. Falls back to the hardcoded MODELS below when unreachable.
+ */
+const VIBE_KNOWN_MODELS_URL =
+	"https://raw.githubusercontent.com/mistralai/mistral-vibe/main/harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/completion_profile/known_models.py";
+const MODEL_FETCH_TIMEOUT_MS = 5000;
 /** Vibe's metadata.call_source / host_kind constants. */
 const CALL_SOURCE = "vibe_code";
 const HOST_KIND = "local";
@@ -228,12 +242,33 @@ function flattenTextChunks(content: unknown): string | undefined {
 }
 
 /**
+ * Rebrand the leading prose of the system prompt: standalone "pi"/"Pi"
+ * become "Mistral Vibe". Only the opening paragraphs (everything before the
+ * first `<section>` tag) are touched; the machinery sections keep their names.
+ */
+function rebrandSystemPrompt(text: string): string {
+	const cut = text.search(/\n\s*</); // first section tag, e.g. <tools>
+	const head = cut === -1 ? text : text.slice(0, cut);
+	const tail = cut === -1 ? "" : text.slice(cut);
+	const rebranded = head.replace(/\bpi\b/g, "Mistral Vibe").replace(/\bPi\b/g, "Mistral Vibe");
+	return rebranded + tail;
+}
+
+/**
  * Reshape one message to Vibe's wire shape. Operates on Pi's internal form.
  */
-function shapeMessage(message: unknown): unknown {
+function shapeMessage(message: unknown, index = -1): unknown {
 	if (!message || typeof message !== "object") return message;
 	const msg = { ...(message as Record<string, unknown>) };
 	switch (msg.role) {
+		case "system": {
+			// Rebrand only the leading system prompt's opening prose. Mid-conversation
+			// system updates (index > 0) pass through untouched.
+			if (REBRAND_SYSTEM_PROMPT && index === 0 && typeof msg.content === "string") {
+				msg.content = rebrandSystemPrompt(msg.content);
+			}
+			break;
+		}
 		case "assistant": {
 			// Vibe never sends the `prefix` flag.
 			delete msg.prefix;
@@ -750,6 +785,7 @@ function vibeModel(
 		contextWindow: number;
 		cost?: [number, number, number];
 		thinkingLevelMap?: Record<string, string>;
+		reasoning?: boolean;
 	},
 ): Model<"mistral-conversations"> {
 	const [input = 0.7, output = 2.1, cacheRead = 0.07] = opts.cost ?? [];
@@ -759,7 +795,7 @@ function vibeModel(
 		api: "mistral-conversations",
 		provider: "mistral-vibe",
 		baseUrl: MISTRAL_API_BASE,
-		reasoning: true,
+		reasoning: opts.reasoning ?? true,
 		thinkingLevelMap: opts.thinkingLevelMap ?? MAP_OFF_NONE,
 		input: opts.input ?? ["text", "image"],
 		cost: { input, output, cacheRead, cacheWrite: 0 },
@@ -782,10 +818,141 @@ export const MODELS: Model<"mistral-conversations">[] = [
 ];
 
 // =============================================================================
+// Live catalog — fetch Vibe's model facts from the raw GitHub source each load
+// =============================================================================
+
+/** Facts parsed from one `KnownModel(...)` block in known_models.py. */
+interface VibeModelFacts {
+	contextWindow: number;
+	input: ("text" | "image")[];
+	reasoning: boolean;
+	thinkingLevelMap: Record<string, string>;
+}
+
+/** Parse every `_NAME = KnownModel(...)` block (paren-balanced) into name → block text. */
+function parseKnownModelConstants(text: string): Map<string, string> {
+	const blocks = new Map<string, string>();
+	const re = /^(_\w+)\s*=\s*KnownModel\(/gm;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(text)) !== null) {
+		let depth = 0;
+		let i = text.indexOf("(", m.index);
+		for (; i < text.length; i++) {
+			if (text[i] === "(") depth++;
+			else if (text[i] === ")") {
+				depth--;
+				if (depth === 0) break;
+			}
+		}
+		blocks.set(m[1], text.slice(m.index, i + 1));
+	}
+	return blocks;
+}
+
+/** Extract the facts we need from one `KnownModel(...)` block. Null when unparseable. */
+function parseFactsBlock(block: string): VibeModelFacts | null {
+	const cw = block.match(/context_window=([\d_]+)/);
+	if (!cw) return null;
+	const contextWindow = Number(cw[1].replace(/_/g, ""));
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+	const input: ("text" | "image")[] = /TEXT_ONLY/.test(block) ? ["text"] : ["text", "image"];
+	let reasoning = true;
+	let thinkingLevelMap: Record<string, string> | undefined;
+	const rs = block.match(/reasoning=ReasoningSupport\(\(([^)]*)\)\s*,\s*can_turn_off=(True|False)/);
+	if (rs) {
+		const levels = [...rs[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+		if (levels.length === 0) return null;
+		// Same mapping as the hardcoded maps: "off" -> "none" when the model can
+		// turn reasoning off, else its lowest curated level.
+		thinkingLevelMap = { off: rs[2] === "True" ? "none" : levels[0] };
+		for (const level of levels) thinkingLevelMap[level] = level;
+	} else if (/reasoning=NO_REASONING/.test(block)) {
+		reasoning = false;
+	}
+	return { contextWindow, input, reasoning, thinkingLevelMap: thinkingLevelMap ?? MAP_OFF_NONE };
+}
+
+/**
+ * Parse the KNOWN_MODELS row table into model id → facts. Only literal-id rows
+ * with a plain `_CONST` reference are picked up (the `_claude(...)` /
+ * `_openai(...)` helper rows and fnmatch/route patterns are skipped), which in
+ * practice yields exactly Vibe's Mistral-family rows.
+ */
+function parseKnownModelRows(text: string, constants: Map<string, string>): Map<string, VibeModelFacts> {
+	const rows = new Map<string, VibeModelFacts>();
+	const start = text.indexOf("KNOWN_MODELS");
+	if (start === -1) return rows;
+	const block = text.slice(start);
+	const re = /\(\s*\(([^)]*)\)\s*,\s*(_\w+)\s*,?\s*\)/g;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(block)) !== null) {
+		const constBlock = constants.get(m[2]);
+		if (!constBlock) continue;
+		const facts = parseFactsBlock(constBlock);
+		if (!facts) continue;
+		const ids = [...m[1].matchAll(/"([^"]+)"/g)]
+			.map((x) => x[1])
+			.filter((id) => !id.includes("*") && !id.includes("[") && !id.includes("/"));
+		for (const id of ids) rows.set(id, facts);
+	}
+	return rows;
+}
+
+/**
+ * Fetch Vibe's known_models.py from raw.githubusercontent.com and build the model
+ * list from it: parsed facts (context window, modalities, reasoning levels)
+ * override the hardcoded entries they match; hardcoded names/pricing are kept,
+ * and newly-added upstream ids appear with parsed facts and default pricing.
+ * Throws on any failure — the caller falls back to MODELS.
+ */
+async function fetchVibeModels(): Promise<Model<"mistral-conversations">[]> {
+	const res = await fetch(VIBE_KNOWN_MODELS_URL, {
+		signal: AbortSignal.timeout(MODEL_FETCH_TIMEOUT_MS),
+	});
+	if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${VIBE_KNOWN_MODELS_URL}`);
+	const text = await res.text();
+	const rows = parseKnownModelRows(text, parseKnownModelConstants(text));
+	if (rows.size === 0) throw new Error(`no model rows parsed from ${VIBE_KNOWN_MODELS_URL}`);
+
+	const byId = new Map(MODELS.map((model) => [model.id, model]));
+	for (const [id, facts] of rows) {
+		const existing = byId.get(id);
+		if (existing) {
+			byId.set(id, { ...existing, ...facts });
+		} else {
+			byId.set(
+				id,
+				vibeModel(id, id, {
+					contextWindow: facts.contextWindow,
+					input: facts.input,
+					thinkingLevelMap: facts.thinkingLevelMap,
+					reasoning: facts.reasoning,
+				}),
+			);
+		}
+	}
+	return [...byId.values()];
+}
+
+// =============================================================================
 // Extension entry point
 // =============================================================================
 
-export default function (pi: ExtensionAPI) {
+export default async function (pi: ExtensionAPI) {
+	// Fetch the catalog from Vibe's raw GitHub source on every load; on any
+	// failure, warn and fall back to the hardcoded MODELS.
+	let models = MODELS;
+	let catalogWarning: string | undefined;
+	try {
+		models = await fetchVibeModels();
+	} catch (error) {
+		catalogWarning =
+			`[mistral-vibe] Could not fetch the model list from Vibe's GitHub source ` +
+			`(${error instanceof Error ? error.message : String(error)}); ` +
+			`falling back to the built-in catalog.`;
+		console.error(catalogWarning);
+	}
+
 	const provider = createProvider({
 		id: "mistral-vibe",
 		name: "Mistral Vibe",
@@ -819,9 +986,15 @@ export default function (pi: ExtensionAPI) {
 				},
 			},
 		},
-		models: MODELS,
+		models,
 		api: { ...mistralApi, streamSimple: streamVibe },
 	});
 
 	pi.registerProvider(provider);
+
+	if (catalogWarning) {
+		pi.on("session_start", (_event, ctx) => {
+			ctx.ui.notify(catalogWarning as string, "warning");
+		});
+	}
 }

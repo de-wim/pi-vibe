@@ -25,7 +25,13 @@ harness (v3.x "Unified Harness"):
 
 Your system prompt and Pi's tool set are your own — that's the point: the
 server sees a structurally identical Mistral Vibe client whose prompt and
-tools happen to be Pi's.
+tools happen to be Pi's. One deliberate exception: the **opening prose of
+the leading system prompt** is rebranded — standalone "pi"/"Pi" become
+"Mistral Vibe" (so it reads "You are a coding assistant running inside
+Mistral Vibe, a coding agent harness"). Everything from the first
+`<section>` tag onward (`<tools>`, `<rules>`, `<docs>`, `<skills>`, …) is
+sent untouched. Disable with `REBRAND_SYSTEM_PROMPT = false` in
+`extensions/mistral-vibe.ts`.
 
 Streaming, message conversion, tool-call assembly, usage/cost accounting,
 cancellation and error handling are delegated to Pi's built-in
@@ -34,10 +40,17 @@ retries, context-overflow handling, etc.).
 
 ## Models
 
-The catalog mirrors Vibe's: `mistral-large-4`, `mistral-large-4-0`,
+On every load the extension fetches Vibe's in-code model facts from the raw
+GitHub source
+(`mistral-vibe` repo, `.../completion_profile/known_models.py`) and merges them
+over a built-in catalog: `mistral-large-4`, `mistral-large-4-0`,
 `mistral-large-latest`, `mistral-vibe-cli-latest` (Mistral Medium 3.5),
 `mistral-medium-latest`, `mistral-vibe-cli-fast`, `mistral-small-latest`, and
-`zai-glm-5-3` — with Vibe's context windows and pricing.
+`zai-glm-5-3` — with Vibe's context windows and pricing. Context windows, input
+modalities and reasoning levels come from the fetched file, so new upstream
+models appear automatically; names and pricing stay from the built-in list. If
+the fetch fails (offline, GitHub down, parse error), a warning is shown and the
+built-in catalog is used unchanged.
 
 ## Install
 
