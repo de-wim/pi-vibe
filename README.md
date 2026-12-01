@@ -40,17 +40,26 @@ retries, context-overflow handling, etc.).
 
 ## Models
 
-On every load the extension fetches Vibe's in-code model facts from the raw
-GitHub source
-(`mistral-vibe` repo, `.../completion_profile/known_models.py`) and merges them
-over a built-in catalog: `mistral-large-4`, `mistral-large-4-0`,
+On every load the extension builds the catalog from two live sources, layered
+over a built-in list (`mistral-large-4`, `mistral-large-4-0`,
 `mistral-large-latest`, `mistral-vibe-cli-latest` (Mistral Medium 3.5),
 `mistral-medium-latest`, `mistral-vibe-cli-fast`, `mistral-small-latest`, and
-`zai-glm-5-3` — with Vibe's context windows and pricing. Context windows, input
-modalities and reasoning levels come from the fetched file, so new upstream
-models appear automatically; names and pricing stay from the built-in list. If
-the fetch fails (offline, GitHub down, parse error), a warning is shown and the
-built-in catalog is used unchanged.
+`zai-glm-5-3`, with Vibe's pricing):
+
+1. Vibe's in-code model facts from the raw GitHub source (`mistral-vibe` repo,
+   `.../completion_profile/known_models.py`) — context windows, input
+   modalities, reasoning levels.
+2. Vibe's picker catalog endpoint `GET /v1/model-catalog?surface=vibe-code`
+   (what `/model` lists in the Vibe CLI; needs the API key) — labels, context
+   windows, vision, reasoning levels. This is where models like
+   `zai-glm-5-3-flash` and `deepseek-v4-1-flash-1017` come from; they are not
+   in the GitHub file. The key is resolved in the same order as for requests:
+   stored `/login` credential in `<agent-dir>/auth.json` (incl. `!command`
+   secret-manager form), then `MISTRAL_API_KEY`, then `$VIBE_HOME/.env`.
+
+New upstream models appear automatically. If a source fails (offline, GitHub
+down, no API key, parse error), a warning is shown and the remaining sources
+are used; with both failing, the built-in catalog is used unchanged.
 
 ## Install
 

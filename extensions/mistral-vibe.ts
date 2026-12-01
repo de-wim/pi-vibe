@@ -80,6 +80,13 @@ const VIBE_ENV_KEY = "MISTRAL_API_KEY";
  */
 const VIBE_KNOWN_MODELS_URL =
 	"https://raw.githubusercontent.com/mistralai/mistral-vibe/main/harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/completion_profile/known_models.py";
+/**
+ * Vibe's picker catalog endpoint (`GET {api_base}/v1/model-catalog?surface=vibe-code`
+ * in vibe/core/model_catalog/_constants.py) — what `/model` lists in the Vibe
+ * CLI. Requires a credential. Models that only exist here (e.g. GLM 5.3 Flash,
+ * DeepSeek V4.1 Flash) are not in known_models.py.
+ */
+const VIBE_MODEL_CATALOG_URL = `${MISTRAL_API_BASE}/v1/model-catalog?surface=vibe-code`;
 const MODEL_FETCH_TIMEOUT_MS = 5000;
 /** Vibe's metadata.call_source / host_kind constants. */
 const CALL_SOURCE = "vibe_code";
@@ -104,6 +111,38 @@ function readVibeEnvKey(): string | undefined {
 		// No .env file — same as Vibe without one.
 	}
 	return undefined;
+}
+
+function piAgentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+}
+
+/**
+ * The stored `/login` credential for this provider from `<agent-dir>/auth.json`
+ * (`PI_CODING_AGENT_DIR` or `~/.pi/agent`). Supports a literal key and Pi's
+ * `!command` secret-manager form. Undefined when absent or unresolvable.
+ */
+async function readStoredApiKey(pi: ExtensionAPI): Promise<string | undefined> {
+	let auth: Record<string, unknown>;
+	try {
+		auth = JSON.parse(readFileSync(join(piAgentDir(), "auth.json"), "utf8")) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+	const entry = auth["mistral-vibe"] as { type?: unknown; key?: unknown } | undefined;
+	if (!entry || entry.type !== "api_key" || typeof entry.key !== "string" || !entry.key) return undefined;
+	if (!entry.key.startsWith("!")) return entry.key;
+	const cmd = entry.key.slice(1);
+	try {
+		const result =
+			process.platform === "win32"
+				? await pi.exec("cmd", ["/c", cmd], { timeout: MODEL_FETCH_TIMEOUT_MS })
+				: await pi.exec("sh", ["-c", cmd], { timeout: MODEL_FETCH_TIMEOUT_MS });
+		const out = result.stdout.trim();
+		return result.code === 0 && out ? out : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 // =============================================================================
@@ -934,24 +973,102 @@ async function fetchVibeModels(): Promise<Model<"mistral-conversations">[]> {
 	return [...byId.values()];
 }
 
+/**
+ * Fetch Vibe's live picker catalog (`/v1/model-catalog?surface=vibe-code`) and
+ * merge it over `base`: catalog entries update context window, vision, label and
+ * reasoning map of known ids and append ids the built-in list lacks. Entries
+ * gated behind a plan (`requires` non-null) are skipped, mirroring Vibe's
+ * `_hide_reasons`. Throws on any failure — the caller keeps the base list.
+ */
+async function mergeVibeCatalog(
+	base: Model<"mistral-conversations">[],
+	apiKey: string | undefined,
+): Promise<Model<"mistral-conversations">[]> {
+	const headers: Record<string, string> = {};
+	if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+	const res = await fetch(VIBE_MODEL_CATALOG_URL, {
+		signal: AbortSignal.timeout(MODEL_FETCH_TIMEOUT_MS),
+		headers,
+	});
+	if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${VIBE_MODEL_CATALOG_URL}`);
+	const data: unknown = await res.json();
+	// Tolerant parse, like Vibe's parse_model_catalog_response: only id+label
+	// identify an entry; one malformed entry is skipped, never fatal.
+	const rawModels = (data as { models?: unknown })?.models;
+	if (!Array.isArray(rawModels)) throw new Error(`no models array in ${VIBE_MODEL_CATALOG_URL}`);
+
+	const byId = new Map(base.map((model) => [model.id, model]));
+	for (const raw of rawModels) {
+		const entry = raw as Record<string, unknown>;
+		if (!entry || typeof entry.id !== "string" || typeof entry.label !== "string") continue;
+		if (entry.requires != null) continue; // plan-gated: hidden in Vibe's picker too
+		const capabilities = (entry.capabilities ?? {}) as Record<string, unknown>;
+		const parameters = (entry.parameters ?? {}) as Record<string, unknown>;
+		const contextWindow =
+			typeof entry.max_context_length === "number" && entry.max_context_length > 0
+				? entry.max_context_length
+				: 262_144; // Vibe's fallback window for unknown models
+		const input: ("text" | "image")[] = capabilities.vision === true ? ["text", "image"] : ["text"];
+		const levels = Array.isArray(parameters.reasoning)
+			? (parameters.reasoning as unknown[]).filter((l): l is string => typeof l === "string")
+			: null;
+		const reasoning = levels !== null && levels.length > 0;
+		const thinkingLevelMap: Record<string, string> | undefined = levels
+			? (() => {
+					const map: Record<string, string> = { off: levels.includes("none") ? "none" : levels[0] };
+					for (const level of levels) map[level] = level;
+					return map;
+				})()
+			: undefined;
+		const existing = byId.get(entry.id);
+		byId.set(
+			entry.id,
+			existing
+				? { ...existing, name: entry.label, contextWindow, input, reasoning, ...(thinkingLevelMap ? { thinkingLevelMap } : {}) }
+				: vibeModel(entry.id, entry.label, {
+						contextWindow,
+						input,
+						thinkingLevelMap,
+						reasoning,
+					}),
+		);
+	}
+	return [...byId.values()];
+}
+
 // =============================================================================
 // Extension entry point
 // =============================================================================
 
 export default async function (pi: ExtensionAPI) {
-	// Fetch the catalog from Vibe's raw GitHub source on every load; on any
-	// failure, warn and fall back to the hardcoded MODELS.
+	// Build the catalog on every load from two live sources — Vibe's raw GitHub
+	// source (in-code model facts) and Vibe's picker catalog endpoint — layered
+	// over the hardcoded MODELS. Each source degrades independently with a
+	// warning; with both failing, the built-in catalog is used unchanged.
 	let models = MODELS;
-	let catalogWarning: string | undefined;
+	const catalogWarnings: string[] = [];
 	try {
 		models = await fetchVibeModels();
 	} catch (error) {
-		catalogWarning =
-			`[mistral-vibe] Could not fetch the model list from Vibe's GitHub source ` +
-			`(${error instanceof Error ? error.message : String(error)}); ` +
-			`falling back to the built-in catalog.`;
-		console.error(catalogWarning);
+		catalogWarnings.push(
+			`Vibe's GitHub source (${error instanceof Error ? error.message : String(error)})`,
+		);
 	}
+	try {
+		// Same resolution order as the provider's auth.apiKey.resolve below:
+		// stored /login credential (auth.json), then env var, then $VIBE_HOME/.env.
+		const apiKey = (await readStoredApiKey(pi)) || process.env[VIBE_ENV_KEY] || readVibeEnvKey();
+		models = await mergeVibeCatalog(models, apiKey);
+	} catch (error) {
+		catalogWarnings.push(
+			`Vibe's model-catalog endpoint (${error instanceof Error ? error.message : String(error)})`,
+		);
+	}
+	const catalogWarning = catalogWarnings.length
+		? `[mistral-vibe] Could not fetch the model list from ${catalogWarnings.join(" and ")}; ` +
+			(catalogWarnings.length === 2 ? "falling back to the built-in catalog." : "using the remaining sources.")
+		: undefined;
+	if (catalogWarning) console.error(catalogWarning);
 
 	const provider = createProvider({
 		id: "mistral-vibe",
@@ -994,7 +1111,7 @@ export default async function (pi: ExtensionAPI) {
 
 	if (catalogWarning) {
 		pi.on("session_start", (_event, ctx) => {
-			ctx.ui.notify(catalogWarning as string, "warning");
+			ctx.ui.notify(catalogWarning, "warning");
 		});
 	}
 }
